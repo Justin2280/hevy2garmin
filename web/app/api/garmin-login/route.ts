@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { workerLogin } from "@/lib/garmin-login-worker";
-import { toResponse } from "@/lib/garmin-login-response";
+import { signInWithCooldown } from "hevy2garmin";
+import { noDatabaseResponse, toResponse } from "@/lib/garmin-login-response";
+import { getDb } from "@/lib/db";
+import { resolveDatabaseUrl } from "@/lib/database-url";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -38,6 +41,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const result = await workerLogin(email, password);
-  return toResponse(process.env.DATABASE_URL, result);
+  // Without a database the session could not be stored, so Garmin is not asked at all.
+  const url = resolveDatabaseUrl();
+  if (!url) return noDatabaseResponse();
+
+  // The engine refuses while Garmin's cooldown runs, and records a new rate limit or clears the
+  // cooldown in this same request. The browser used to record a rate limit for every
+  // rate_limited answer, refusals included, so each press during a cooldown made it longer (#843).
+  // A cooldown that cannot be read counts as none, so it never blocks the only way back in.
+  const result = await signInWithCooldown(getDb(), () => workerLogin(email, password));
+  return toResponse(url, result);
 }

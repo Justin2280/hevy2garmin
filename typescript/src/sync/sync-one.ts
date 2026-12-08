@@ -24,15 +24,23 @@
  * ALL THREE gate the upload. In dryRun mode layers 1 and 2 run (reads only) to
  * compute the decision, but NO claim, NO upload, NO finalize, NO ledger write.
  *
+ * Resync (`targetActivityId`) turns layer 1 around and replaces layer 2: the
+ * workout must already be synced, and its stored Garmin activity is found by
+ * its id instead of being matched by time. It never reaches layer 3, because
+ * it never uploads.
+ *
  * All IO goes through `SyncDeps`: the store, a lazily built Garmin gateway, and
  * the Hevy fetch. The engine itself is pure orchestration.
  */
 import { generateFit, type FitResult, type HevyWorkout as FitWorkout } from "../fit";
+import { GarminUploadRejected } from "../garmin";
 import { dailyHrToPoints, HRBackupError, hrForSync, type HrPoint } from "../hr";
+import { toUtcDate } from "../match";
 import { filterUnsynced } from "./dedup";
 import { generateDescription } from "./description";
 import { checkGracePeriod, DEFAULT_GRACE_MINUTES } from "./grace";
-import { mergeIntoWatchActivity, type MergeOptions } from "./merge";
+import { nameActivity, resendIntoActivity, type NamedActivity } from "./resend";
+import { mergeIntoWatchActivity, type GarminMeasured, type MergeOptions } from "./merge";
 import type { GarminGateway, SyncDeps } from "./gateway";
 import type {
   CandidateWorkout,
@@ -85,6 +93,40 @@ function hrDeps(deps: SyncDeps, gateway: GarminGateway) {
             dailyHrToPoints(await gateway.dailyHeartRate!(start.toISOString().slice(0, 10)), start, end)
         : undefined),
   };
+}
+
+/**
+ * Heart rate for a resync, found without a single write.
+ *
+ * The stored activity's own FIT comes first, as it does for a replace, then the
+ * usual fallbacks, so the calories and average HR a resync writes are the ones
+ * a normal sync would. The backup and cache writers are left out: nothing is
+ * about to be deleted, and a resync changes only the activity and its ledger
+ * row.
+ *
+ * `hrForSync` refuses to fall back while a source activity is set, because for
+ * a replace that activity is about to be deleted. Here it is not, so that
+ * refusal is answered by asking again without one. HR is never a reason for a
+ * resync to fail.
+ */
+async function hrForResync(
+  workout: DedupWorkout,
+  deps: SyncDeps,
+  gateway: GarminGateway,
+  activityId: number,
+): Promise<HrPoint[] | null> {
+  const { saveBackup: _backup, saveCache: _cache, ...sources } = hrDeps(deps, gateway);
+  try {
+    return await hrForSync(workout, sources, { enabled: true, sourceActivityId: activityId });
+  } catch (err) {
+    if (!(err instanceof HRBackupError)) return null;
+    return hrForSync(workout, sources, { enabled: true }).catch(() => null);
+  }
+}
+
+/** YYYY-MM-DD, `days` from `d`, in UTC. */
+function isoDay(d: Date, days: number): string {
+  return new Date(d.getTime() + days * 86_400_000).toISOString().slice(0, 10);
 }
 
 function workoutView(w: DedupWorkout): SyncOneResult["workout"] {
@@ -144,19 +186,35 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   const mergeOptions = mergeOptionsOf(merge);
   const hrFusion = options.hrFusion ?? true;
   const profile = options.profile;
+  // Only meaningful where a merge actually runs: live, with merge on.
+  const mergeOnly = Boolean(options.mergeOnly) && !dryRun && Boolean(merge.enabled);
+  const resyncActivityId = options.targetActivityId ?? null;
   const { store } = deps;
 
   // 1) Fetch the Hevy list + the dedup id-sets, then pick the next unsynced
-  //    candidate (dedup layer 1, pure). Reads only.
+  //    candidate (dedup layer 1, pure). Reads only. A resync picks from the
+  //    whole list instead, because its workout is synced and so never a
+  //    candidate.
   const workouts = await deps.fetchWorkouts();
   const [syncedIds, pendingIds] = await Promise.all([store.loadSyncedIds(), store.loadPendingIds()]);
   const candidates = filterUnsynced(workouts, syncedIds, pendingIds);
   const remaining = candidates.length;
-  const workout = targetHevyId
-    ? candidates.find((c) => String(c.id) === targetHevyId) ?? null
-    : candidates[0] ?? null;
+  const workout =
+    resyncActivityId != null
+      ? workouts.find((w) => String(w.id) === targetHevyId) ?? null
+      : targetHevyId
+        ? candidates.find((c) => String(c.id) === targetHevyId) ?? null
+        : candidates[0] ?? null;
 
   if (!workout) {
+    if (resyncActivityId != null) {
+      return {
+        ...emptyResult(dryRun, "stored_activity", remaining),
+        status: "error",
+        existingGarminActivityId: resyncActivityId,
+        error: `Hevy workout ${targetHevyId} was not found, so there is nothing to resync from`,
+      };
+    }
     return emptyResult(dryRun, "no_candidates", 0);
   }
 
@@ -167,8 +225,18 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   const startTime = (workout.start_time as string | null) ?? null;
 
   // Re-confirm layer 1 against the live ledger for the picked id (guards a
-  // concurrent sync that resolved this id after the id-set snapshot).
-  if (await store.isSynced(wid)) {
+  // concurrent sync that resolved this id after the id-set snapshot). A resync
+  // needs the opposite: there is no stored activity to push into until the
+  // workout has been synced.
+  const synced = await store.isSynced(wid);
+  if (resyncActivityId != null && !synced) {
+    return {
+      ...emptyResult(dryRun, "not_synced", remaining),
+      status: "skipped",
+      workout: workoutView(workout),
+    };
+  }
+  if (resyncActivityId == null && synced) {
     return {
       ...emptyResult(dryRun, "already_synced", remaining),
       status: "skipped",
@@ -179,7 +247,17 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   // The grace period. Checked before any Garmin call: a workout this new is one
   // whose watch activity may still be on the user's wrist, and uploading now is
   // what creates the duplicate the merge path exists to avoid.
-  if (respectGrace && checkGracePeriod(workout, graceMinutes).withinGrace) {
+  //
+  // Merge-only replaces it. That mode never uploads without a watch activity
+  // to merge into, so the reason for the wait is gone, and holding the
+  // workout back here would stop the merge from running at all. A resync
+  // never uploads either, and its activity is already on Garmin.
+  if (
+    respectGrace &&
+    !mergeOnly &&
+    resyncActivityId == null &&
+    checkGracePeriod(workout, graceMinutes).withinGrace
+  ) {
     return {
       ...emptyResult(dryRun, "within_grace", remaining),
       status: "deferred",
@@ -203,44 +281,163 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   // and can finish the sync without a FIT ever being encoded.
   const gateway = await deps.gateway();
 
+  // Activities the ledger already gives to OTHER workouts (#820, the TypeScript
+  // side of #796). The merge match, the start-time lookup and the upload's
+  // resolve all skip them, so a workout that starts close to the previous one
+  // cannot take that one's activity. This workout's own earlier activity stays
+  // findable, and a failed read leaves the engine as it was without it.
+  const claimedIds: string[] = store.knownGarminActivityIds
+    ? Array.from(await store.knownGarminActivityIds(wid).catch(() => new Set<string>()))
+    : [];
+  const excludeWith = (extra: number | null): Array<number | string> | null => {
+    const ids: Array<number | string> = [...claimedIds];
+    if (extra != null) ids.push(extra);
+    return ids.length ? ids : null;
+  };
+  const mergeOpts: MergeOptions = claimedIds.length
+    ? { ...mergeOptions, excludeActivityIds: claimedIds }
+    : mergeOptions;
+
   /**
-   * Finish a sync that landed in the user's own watch activity: name it, write
-   * the description, and record it as synced by `merge` rather than `upload`,
-   * because no FIT of ours exists on Garmin.
+   * Finish a sync that landed in an activity already on Garmin: name it, write
+   * the description, and record it. A merge into the user's own watch activity
+   * records `merge` rather than `upload`, because no FIT of ours exists on
+   * Garmin. A resync records whichever of the two its stored activity is.
+   *
+   * On a watch recording (`measured` set), Garmin's own calories and heart
+   * rate are what the description and the ledger carry. Where Garmin has no
+   * value the estimate stands, except the calories when there was no heart
+   * rate at all: that estimate is only the 90 bpm guess, so no number is
+   * written rather than a wrong one.
    */
-  async function finishMerge(
+  async function finishInPlace(
     activityId: number,
-    setsPushed: number,
-    fallbackReason: string | null = null,
+    opts: {
+      setsPushed: number;
+      fallbackReason?: string | null;
+      syncMethod?: "merge" | "upload";
+      decision?: DedupDecision;
+      /** HR to compute the calories and average from, as a normal sync's FIT would. */
+      hrSamples?: HrPoint[] | null;
+      /** Garmin's values on the activity, for a watch recording; null for our own upload. */
+      measured?: GarminMeasured | null;
+    },
   ): Promise<SyncOneResult> {
-    const stats = fitStatsOf(generateFit(picked as unknown as FitWorkout, null, { profile }));
-    await gateway.rename(activityId, title);
-    if (descriptionEnabled) {
-      await gateway.describe(activityId, generateDescription(picked, stats.calories, stats.avgHr));
-    }
+    const named = await nameActivity(gateway, picked, activityId, {
+      hrSamples: opts.hrSamples ?? null,
+      measured: opts.measured ?? null,
+      profile,
+      description: descriptionEnabled,
+    });
+    return recordInPlace(activityId, named, opts);
+  }
+
+  /** Record a sync that landed in an activity already on Garmin, once it is named. */
+  async function recordInPlace(
+    activityId: number,
+    named: NamedActivity,
+    {
+      setsPushed,
+      fallbackReason = null,
+      syncMethod = "merge",
+      decision = "existing_garmin_activity",
+      resync = false,
+    }: {
+      setsPushed: number;
+      fallbackReason?: string | null;
+      syncMethod?: "merge" | "upload";
+      decision?: DedupDecision;
+      /** Tells the store this rewrites an existing row, so it keeps the sync time. */
+      resync?: boolean;
+    },
+  ): Promise<SyncOneResult> {
     await store.markSynced(wid, {
       garminActivityId: String(activityId),
       title,
-      calories: stats.calories,
-      avgHr: stats.avgHr,
+      calories: named.calories,
+      avgHr: named.avgHr,
       hevyUpdatedAt: (picked.updated_at as string | null) ?? null,
-      syncMethod: "merge",
+      syncMethod,
+      ...(resync ? { resync: true } : {}),
     });
     return {
       status: "synced",
       dryRun: false,
       wouldUpload: false,
-      dedupDecision: "existing_garmin_activity",
+      dedupDecision: decision,
       workout: workoutView(picked),
-      fitStats: stats,
+      fitStats: named.stats,
       existingGarminActivityId: activityId,
       garminActivityId: activityId,
       remaining,
-      syncMethod: "merge",
+      syncMethod,
       error: null,
       mergeFallbackReason: fallbackReason,
       setsPushed,
     };
+  }
+
+  // 1b) RESYNC. The activity is the one the ledger stored, so everything below
+  //     is skipped: the merge's search, the start-time lookup, the claim and
+  //     the upload. There is nothing to match and nothing to upload, and the
+  //     HR the activity has is the HR it keeps.
+  if (resyncActivityId != null) {
+    const outcome = await resendIntoActivity(
+      gateway,
+      picked,
+      resyncActivityId,
+      {
+        mergeOptions,
+        // `describe` keeps a watch recording's own sets. Our own upload has none
+        // of the watch's to keep, so it is rewritten whatever the strategy.
+        keepWatchSets: Boolean(merge.enabled && mergeOptions.strategy === "describe"),
+        description: descriptionEnabled,
+        profile,
+        dryRun,
+        // Respects `hr_fusion` as the normal path does, and is asked for only
+        // once the sets are in.
+        hrSamples: hrFusion ? () => hrForResync(picked, deps, gateway, resyncActivityId) : null,
+      },
+      { store },
+    );
+    switch (outcome.status) {
+      case "missing":
+        return {
+          ...emptyResult(dryRun, "stored_activity", remaining),
+          status: "target_missing",
+          workout: workoutView(picked),
+          existingGarminActivityId: resyncActivityId,
+        };
+      case "error":
+        return {
+          ...emptyResult(dryRun, "stored_activity", remaining),
+          status: "error",
+          workout: workoutView(picked),
+          existingGarminActivityId: resyncActivityId,
+          error: outcome.error,
+        };
+      case "dry_run":
+        return {
+          status: "dry_run",
+          dryRun: true,
+          wouldUpload: false,
+          dedupDecision: "stored_activity",
+          workout: workoutView(picked),
+          fitStats: outcome.fitStats,
+          existingGarminActivityId: resyncActivityId,
+          garminActivityId: resyncActivityId,
+          remaining,
+          syncMethod: outcome.syncMethod,
+          error: null,
+        };
+      case "resent":
+        return recordInPlace(resyncActivityId, outcome.named, {
+          setsPushed: outcome.setsPushed,
+          syncMethod: outcome.syncMethod,
+          decision: "stored_activity",
+          resync: true,
+        });
+    }
   }
 
   // 2) MERGE. Live path only — merging writes to an activity the user already
@@ -250,11 +447,37 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   let forceFreshUpload = false;
 
   if (!dryRun && merge.enabled) {
-    const outcome = await mergeIntoWatchActivity(gateway, workout, mergeOptions);
+    const outcome = await mergeIntoWatchActivity(gateway, workout, mergeOpts, { store });
     if (outcome.merged && outcome.activityId != null) {
-      return finishMerge(outcome.activityId, outcome.setsPushed ?? 0);
+      return finishInPlace(outcome.activityId, {
+        setsPushed: outcome.setsPushed ?? 0,
+        measured: outcome.measured ?? null,
+      });
     }
     mergeFallbackReason = outcome.reason ?? null;
+    // Merge-only, and the merge found no activity at all: the watch recording
+    // has not reached Garmin yet, or Garmin could not be asked. Leave the
+    // workout for the next attempt. Nothing was claimed or written, so there
+    // is nothing to undo.
+    //
+    // Keyed on the activity id, not on `merged`. A `replace` match comes back
+    // unmerged by design, with the id set, and treating it as "not yet" is the
+    // bug the Python version had: every replace user synced only on the last
+    // attempt, about 25 minutes late.
+    if (mergeOnly && outcome.activityId == null) {
+      return {
+        ...emptyResult(false, "would_upload", remaining),
+        status: "merge_pending",
+        workout: workoutView(workout),
+        mergeFallbackReason,
+      };
+    }
+    // The merge was undone because Garmin dropped the exercise names. The
+    // start-time lookup would match the very activity we just restored and skip
+    // the upload, so it is bypassed and the workout gets a real named one.
+    if (outcome.forceFreshUpload) {
+      forceFreshUpload = true;
+    }
     // `replace`: the watch activity is ours to delete, but only after the named
     // upload lands AND its heart rate is secured.
     if (outcome.replaceWatchActivity && outcome.activityId != null) {
@@ -275,10 +498,19 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
       // HR before the activity can be deleted. Switching the toggle off must
       // not become permission to destroy the only recording, so the protection
       // always runs and only the embedding is gated, as in `sync.py`.
-      const found = await hrForSync(workout, hrDeps(deps, gateway), {
-        enabled: true,
-        sourceActivityId: watchActivityId,
-      });
+      const hrOptions = { enabled: true, sourceActivityId: watchActivityId };
+      let found = await hrForSync(workout, hrDeps(deps, gateway), hrOptions);
+
+      // Ask a second time when the first found nothing. Garmin's daily
+      // monitoring feed lags, so a workout that finished recently often has no
+      // readings for its window on the first ask and does on the second. The
+      // grace period makes this MORE likely rather than less, because an
+      // unattended run reaches the workout not long after its window opens.
+      // Python does the same at `sync.py:545-557`.
+      if (!found || !found.length) {
+        found = await hrForSync(workout, hrDeps(deps, gateway), hrOptions);
+      }
+
       hrSamples = hrFusion ? found : null;
     } catch (err) {
       if (!(err instanceof HRBackupError)) throw err;
@@ -287,12 +519,18 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
       // sets still land, and only the exercise names are lost. Matches the
       // Python fallback, which exists because aborting the sync here was a
       // regression users felt (#244).
-      const inPlace = await mergeIntoWatchActivity(gateway, workout, {
-        ...mergeOptions,
-        strategy: "merge",
-      });
+      const inPlace = await mergeIntoWatchActivity(
+        gateway,
+        workout,
+        { ...mergeOpts, strategy: "merge" },
+        { store },
+      );
       if (inPlace.merged && inPlace.activityId != null) {
-        return finishMerge(inPlace.activityId, inPlace.setsPushed ?? 0, err.message);
+        return finishInPlace(inPlace.activityId, {
+          setsPushed: inPlace.setsPushed ?? 0,
+          fallbackReason: err.message,
+          measured: inPlace.measured ?? null,
+        });
       }
       // Even that failed. Keep the watch activity and upload alongside it, so
       // the workout still syncs and nothing the user had is lost.
@@ -314,7 +552,7 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
   //    meant to take its place.
   const existingId = forceFreshUpload
     ? null
-    : await gateway.findExistingActivity(startTime, watchActivityId != null ? [watchActivityId] : null);
+    : await gateway.findExistingActivity(startTime, excludeWith(watchActivityId));
 
   if (existingId) {
     // Garmin already has this workout. NEVER upload — match it.
@@ -402,10 +640,35 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
     };
   }
 
+  // Snapshot the activities around this workout BEFORE uploading. It is what
+  // lets a later reconcile tell our upload apart from something that was
+  // already there, and without it reconcile can adopt the user's own watch
+  // recording and record it as ours. Python does the same at `sync.py:616-624`
+  // and, like Python, a snapshot that throws drops the claim and re-raises
+  // rather than uploading blind.
+  let snapshotIds: string[] = [];
+  try {
+    const start = String(workout.start_time ?? workout.startTime ?? "");
+    const end = String(workout.end_time ?? workout.endTime ?? "") || start;
+    const from = toUtcDate(start);
+    const to = toUtcDate(end) ?? from;
+    if (from && to) {
+      const snapshot = await gateway.activitiesByDate(isoDay(from, -1), isoDay(to, 1));
+      snapshotIds = snapshot
+        .map((a) => (a as { activityId?: number | string }).activityId)
+        .filter((id): id is number | string => id != null)
+        .map(String);
+    }
+  } catch (err) {
+    await store.deletePending(wid).catch(() => {});
+    throw err;
+  }
+
   try {
     await store.updatePending(wid, {
       phase: "processing",
       attempt_count: 1,
+      pre_upload_ids: snapshotIds,
       watch_activity_id: watchActivityId != null ? String(watchActivityId) : null,
     });
 
@@ -413,15 +676,61 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
     // workout's start time, so the lookup would otherwise hand back the id we
     // are about to delete and the rename, describe and delete would all land on
     // a dead activity (#596).
-    const uploadResult = await gateway.upload(
-      fitResult.fit,
-      startTime,
-      watchActivityId != null ? [watchActivityId] : null,
-    );
-    const activityId = uploadResult.activityId;
+    const uploadResult = await gateway.upload(fitResult.fit, startTime, excludeWith(watchActivityId));
+
+    // Record which import this was, so a reconcile can ask Garmin about this
+    // exact upload instead of guessing from start times.
+    if (uploadResult.uploadId != null) {
+      await store
+        .updatePending(wid, { upload_id: String(uploadResult.uploadId), last_error: null })
+        .catch(() => {});
+    }
+
+    // Do not trust an id that was already there. Garmin can answer with a
+    // pre-existing activity, and adopting one would mark the workout synced
+    // against something we did not create. Checked against the snapshot and the
+    // watch copy, as `sync.py:648-651` does.
+    const returned = uploadResult.activityId;
+    const activityId =
+      returned != null &&
+      !snapshotIds.includes(String(returned)) &&
+      String(returned) !== String(watchActivityId ?? "")
+        ? returned
+        : null;
+
+    // No activity we are willing to call ours. Either Garmin returned nothing
+    // we could resolve, or it returned something that was already there. Either
+    // way we do not know what happened, so the row stays parked for reconcile
+    // rather than being written as a success against a null id. Python keeps it
+    // pending for the same reason (`sync.py:648-651`).
+    if (activityId == null) {
+      await store
+        .updatePending(wid, {
+          phase: "processing",
+          last_error:
+            returned != null
+              ? `upload resolved to ${returned}, which existed before this upload`
+              : "upload produced no activity id",
+        })
+        .catch(() => {});
+      return {
+        status: "processing",
+        dryRun: false,
+        wouldUpload: true,
+        dedupDecision: "would_upload",
+        workout: workoutView(workout),
+        fitStats,
+        existingGarminActivityId: null,
+        garminActivityId: null,
+        remaining,
+        syncMethod: "upload",
+        error: null,
+        mergeFallbackReason,
+      };
+    }
 
     // Finalize: rename + describe, then write the terminal row and clear the claim.
-    if (activityId) {
+    {
       await gateway.rename(activityId, title);
       if (descriptionEnabled) {
         await gateway.describe(activityId, generateDescription(workout, fitStats.calories, fitStats.avgHr));
@@ -432,6 +741,18 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
       if (watchActivityId != null) {
         try {
           await gateway.deleteActivity(watchActivityId);
+          // That copy has usually already reached intervals.icu, where the
+          // named activity replacing it would otherwise show up as a duplicate.
+          // Never allowed to fail the sync: the Garmin delete already happened
+          // and tidying elsewhere is not worth losing it over (#586).
+          if (deps.onWatchActivityDeleted && startTime) {
+            await deps
+              .onWatchActivityDeleted(watchActivityId, startTime, {
+                hevyId: wid,
+                workoutEnd: typeof workout.end_time === "string" && workout.end_time ? workout.end_time : null,
+              })
+              .catch(() => {});
+          }
         } catch (e) {
           // Two activities is a worse outcome than one, but it is recoverable
           // and losing the sync is not. Report it and keep the success.
@@ -461,21 +782,35 @@ export async function syncOneWorkout(deps: SyncDeps, options: SyncOneOptions = {
       syncMethod: "upload",
       error: null,
       mergeFallbackReason,
+      // Fusion was on, the activity is up, and there was no HR to put in it.
+      // The user turned this setting on, so the one case where it did nothing
+      // should not be silent (#601).
+      noHr: hrFusion && !(hrSamples && hrSamples.length),
     };
   } catch (err) {
-    // The upload may or may not have reached Garmin. Park the pending row in
-    // 'processing' with the error rather than deleting it, so it is never
-    // blindly re-uploaded — reconciliation resolves it later.
+    // Two outcomes that mean opposite things.
+    //
+    // A rejection is definitive: Garmin refused the import, nothing was
+    // created, and no amount of looking or waiting will find it. It parks as
+    // 'failed' so it stops pretending it might still resolve.
+    //
+    // Anything else may or may not have reached Garmin, so it parks as
+    // 'processing' and reconciliation goes looking. Reporting that as an error
+    // invited a retry, and a retry is exactly what must not happen here.
     const message = err instanceof Error ? err.message : String(err);
+    const rejected = err instanceof GarminUploadRejected;
     try {
-      await store.updatePending(wid, { phase: "processing", last_error: message.slice(0, 1000) });
+      await store.updatePending(wid, {
+        phase: rejected ? "failed" : "processing",
+        last_error: message.slice(0, 1000),
+      });
     } catch {
       // If even the checkpoint write fails, drop the claim so the workout can
       // be re-evaluated rather than being wedged in a bad state.
       await store.deletePending(wid).catch(() => {});
     }
     return {
-      status: "error",
+      status: rejected ? "failed" : "processing",
       dryRun: false,
       wouldUpload: true,
       dedupDecision: "would_upload",

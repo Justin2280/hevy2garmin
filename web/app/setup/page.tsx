@@ -1,33 +1,52 @@
 import { getDb } from "@/lib/db";
+import { demoMode } from "@/lib/demo";
+import { demoSetup } from "@/lib/demo-data";
 import { authEnabled, productionRuntime } from "@/lib/auth";
 import { loadGarminConnection, loadHevyConnection, type Connection } from "@/lib/connections";
 import { ConnectHevy } from "@/components/connect-hevy";
 import { ConnectGarmin } from "@/components/connect-garmin";
+import { directGarminLogin } from "@/lib/direct-login-flag";
+import { SetupTimezone } from "@/components/setup-timezone";
 
-// Queries the live hevy2garmin Postgres per request — never at build time.
-export const dynamic = "force-dynamic";
+import { connection } from "next/server";
+
+// Self-hosted, this reads Postgres per request and renders dynamically. The public
+// demo has no database and serves fixed sample data, so it prerenders as a static
+// page. The connection() call in the component forces the dynamic render off the
+// demo; leaving it out in demo mode lets the page be prerendered at build.
 
 interface SetupData {
   dbConfigured: boolean;
   hevy: Connection;
   garmin: Connection;
+  /** user_profile.timezone, or null when nothing has been chosen yet (#639). */
+  timezone: string | null;
 }
 
 const NONE: Connection = { connected: false, connectedAt: null };
-const EMPTY: SetupData = { dbConfigured: false, hevy: NONE, garmin: NONE };
+const EMPTY: SetupData = { dbConfigured: false, hevy: NONE, garmin: NONE, timezone: null };
 
 async function loadSetup(): Promise<SetupData> {
+  if (demoMode()) return demoSetup();
   let sql: ReturnType<typeof getDb>;
   try {
     sql = getDb();
   } catch {
     return EMPTY;
   }
-  const [hevy, garmin] = await Promise.all([
+  const [hevy, garmin, profile] = await Promise.all([
     loadHevyConnection(sql),
     loadGarminConnection(sql),
+    sql`SELECT value FROM app_cache WHERE key = 'user_profile' LIMIT 1`.catch(
+      () => [] as Array<{ value: unknown }>,
+    ),
   ]);
-  return { dbConfigured: true, hevy, garmin };
+  const raw = profile[0]?.value;
+  const tz =
+    raw && typeof raw === "object" && typeof (raw as { timezone?: unknown }).timezone === "string"
+      ? ((raw as { timezone: string }).timezone.trim() || null)
+      : null;
+  return { dbConfigured: true, hevy, garmin, timezone: tz };
 }
 
 function fmtDate(value: string | null): string {
@@ -37,15 +56,29 @@ function fmtDate(value: string | null): string {
   return d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
-function StatusDot({ connected }: { connected: boolean }) {
+/**
+ * `labels` exists because a timezone is not a connection (#639). Reusing this
+ * dot unchanged put "Not connected" under the Timezone heading, which reads as
+ * a broken integration rather than a field nobody has filled in yet.
+ */
+function StatusDot({
+  connected,
+  labels = ["Connected", "Not connected"],
+  tone = "bg-danger",
+}: {
+  connected: boolean;
+  labels?: [string, string];
+  /** A missing timezone is not a failure, so it should not be red like one. */
+  tone?: string;
+}) {
   return (
     <span className="inline-flex items-center gap-2">
       <span
-        className={`inline-block h-2.5 w-2.5 rounded-full ${connected ? "bg-success" : "bg-danger"}`}
+        className={`inline-block h-2.5 w-2.5 rounded-full ${connected ? "bg-success" : tone}`}
         aria-hidden
       />
       <span className={`text-xs ${connected ? "text-success" : "text-text-muted"}`}>
-        {connected ? "Connected" : "Not connected"}
+        {connected ? labels[0] : labels[1]}
       </span>
     </span>
   );
@@ -90,7 +123,11 @@ function SetPasswordFirst() {
 }
 
 export default async function SetupPage() {
-  if (productionRuntime() && !authEnabled()) return <SetPasswordFirst />;
+  if (!demoMode()) await connection();
+  // The public demo is read-only and has no owner to set a password, so it shows
+  // the connected sample here rather than the password prompt, the same choice the
+  // proxy makes for every demo page (#634).
+  if (productionRuntime() && !authEnabled() && !demoMode()) return <SetPasswordFirst />;
   const data = await loadSetup();
   const hevyConnected = data.hevy.connected;
   const garminConnected = data.garmin.connected;
@@ -135,7 +172,18 @@ export default async function SetupPage() {
             Connected {fmtDate(data.garmin.connectedAt)}.
           </p>
         )}
-        <ConnectGarmin connected={garminConnected} />
+        <ConnectGarmin connected={garminConnected} directLogin={directGarminLogin()} />
+      </section>
+
+      {/* Timezone (#639). Last, because it only matters once something can sync,
+          and first-time users should not meet a text field before the two
+          connections that actually gate everything. */}
+      <section className="mt-6 rounded-xl border border-border bg-surface-elevated p-5">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <h2 className="text-lg font-semibold text-text">Timezone</h2>
+          <StatusDot connected={data.timezone !== null} labels={["Set", "Not set"]} tone="bg-text-muted" />
+        </div>
+        <SetupTimezone current={data.timezone} />
       </section>
     </main>
   );
